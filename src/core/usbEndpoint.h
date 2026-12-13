@@ -22,6 +22,7 @@ class usbHardwareEndpoint
     usbHardwareEndpoint(usbEndpoint *parent);
     void interrupt(usbHardwareEndpoint::interruptType info, uint16_t msg);
     
+    virtual void read(uint16_t msgSize)=0;
     virtual uint16_t write(uint8_t *data, uint16_t nBytes)=0;
     virtual void writeZLP()=0;
     virtual void writeStall()=0;

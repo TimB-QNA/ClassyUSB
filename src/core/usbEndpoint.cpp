@@ -11,11 +11,11 @@ usbHardwareEndpoint::usbHardwareEndpoint(usbEndpoint *parent){
  */
 void usbHardwareEndpoint::interrupt(usbHardwareEndpoint::interruptType info, uint16_t msg){
   switch(info){
-    case interruptType::dataRx: m_parent->dataRecieved(msg); readComplete(); break;
+    case interruptType::dataRx: read(msg); m_parent->dataRecieved(msg); readComplete(); break;
     case interruptType::dataTx: m_parent->transmitComplete(); isWriting=false;
   }
 }
-    
+
 usbEndpoint::usbEndpoint(uint16_t bufferSz, usbEndpoint::endpointSize sz, usbEndpoint::endpointDirection uDir, usbEndpoint::endpointType uType){
   bufferSize=bufferSz;
   size=sz;
