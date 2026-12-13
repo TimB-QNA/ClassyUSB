@@ -24,6 +24,7 @@ class samD21usbEndpoint : public usbHardwareEndpoint
     uint8_t typeCode(usbEndpoint::endpointType type);
     void configure();
 
+    void read(uint16_t nBytes);
     uint16_t write(uint8_t *data, uint16_t nBytes);
     void writeZLP();
     void writeStall();

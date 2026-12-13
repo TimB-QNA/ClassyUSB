@@ -281,6 +281,10 @@ void samD21usbEndpoint::configure(){
   isWriting=false;
 }
 
+void samD21usbEndpoint::read(uint16_t nBytes){
+  // Do Nothing because SAMD21 uses DMA to dump all data into the pre-configured buffer
+}
+
 void samD21usbEndpoint::readComplete(){
   out->PCKSIZE.bit.BYTE_COUNT=0;
   out->PCKSIZE.bit.MULTI_PACKET_SIZE=0;
