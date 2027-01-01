@@ -8,6 +8,13 @@
 
 #define USBHS_RAM_ADDR 0xA0100000u
 
+//! Iterations to spin waiting for an IN bank to become free before giving up.
+#define SAMV71USB_IN_TIMEOUT 0x00100000u
+
+//! Set to 1 to trace IN transfers. The per-byte printf is slow enough to
+//! change the timing of a control transfer, so it is off by default.
+#define SAMV71USB_DEBUG_IN 0
+
 //! Get 64-, 32-, 16- or 8-bit access to FIFO data register of selected endpoint.
 //! @param ep Endpoint of which to access FIFO data register
 //! @param scale Data scale in bits: 64, 32, 16 or 8
@@ -408,50 +415,85 @@ void samV71usbEndpoint::readComplete(){
 }
 
 uint16_t samV71usbEndpoint::write(uint8_t *data, uint16_t nBytes){
-  
+  uint32_t timeout;
+
   if (data!=nullptr) memcpy(m_parent->inBuffer, data, nBytes);
   m_inBufferBytes=nBytes;
-/*
-  uint16_t i;
-  printf("Write - %i - ", nBytes);
-  for (i=0;i<nBytes;i++) printf("%02x ", m_parent->inBuffer[i]);
-  printf("\r\n");
-*/ 
 
+  isWriting=true;
   sendIN();
-  
+
+  /* Wait for the transfer to complete.
+   *
+   * usbDev::deviceEndpoint::dataRecieved() requests a STALL on every path out
+   * of the function, including the ones that succeeded. Datasheet 38.5.2.10
+   * states that while STALLRQ is set "all following requests are discarded
+   * ... and handshaked with a STALL", so returning before the host has
+   * collected the bank loses the data we just queued.
+   *
+   * The SAMD21 driver avoids this by polling TRCPT1 here; do the equivalent
+   * and poll TXINI, which hardware sets again once the bank is free.
+   */
+  if (m_parent->async){
+    timeout=SAMV71USB_IN_TIMEOUT;
+    while ((USBHS->USBHS_DEVEPTISR[m_epIdx] & USBHS_DEVEPTISR_TXINI)==0){
+      if ((USBHS->USBHS_DEVEPTISR[m_epIdx] & USBHS_DEVEPTISR_STALLEDI)!=0) break;
+      if (timeout==0) break;
+      timeout--;
+    }
+    isWriting=false;
+    return nBytes;
+  }
+
   return 0;
 }
 
 void samV71usbEndpoint::sendIN(){
   uint16_t i;
-  uint32_t dat;
-  
-  USBHS->USBHS_DEVEPTIDR[m_epIdx] = 1 << 0; // Ack Tx (IN) data
+  uint32_t timeout;
+
+  /* Wait for the current bank to be free. Datasheet 38.5.2.12: hardware sets
+   * TXINI (together with FIFOCON) when the bank can be written.
+   */
+  timeout=SAMV71USB_IN_TIMEOUT;
+  while ((USBHS->USBHS_DEVEPTISR[m_epIdx] & USBHS_DEVEPTISR_TXINI)==0){
+    if (timeout==0){
+      printf("EP %u - IN bank busy, send abandoned\r\n", m_epIdx);
+      return;
+    }
+    timeout--;
+  }
+
+#if SAMV71USB_DEBUG_IN
   printf("DevEptIsr = %08lx\r\n", USBHS->USBHS_DEVEPTISR[m_epIdx] );
- 
   printf("Send - %i - ", m_inBufferBytes);
   for (i=0;i<m_inBufferBytes;i++) printf("%02x ", m_parent->inBuffer[i]);
   printf("\r\n");
-   
+#endif
+
   // Write to hardware endpoint buffer.
   volatile uint8_t *fifo = (uint8_t *) & endpoint_fifo_access(m_epIdx, 8);
-  
+
   for (i=0;i<m_inBufferBytes;i++){
     *fifo++ = m_parent->inBuffer[i];
   }
-  
-  printf("Bytes = %u\r\lln", USBHS->USBHS_DEVEPTISR[m_epIdx] >> 20 & 0x3FF);
-  
-//  Set_bits(USBHS->USBHS_DEVEPTISR[m_epIdx], m_outBytes << 20 ); // Set number of bytes
-//  USBHS->USBHS_DEVEPTIDR[m_epIdx] = 1 << 14; // Perform hardware write
-  
-  USBHS->USBHS_DEVEPTICR[m_epIdx] = 1 << 0; // Perform hardware write
-  
-  Set_bits(USBHS->USBHS_DEVEPTIER[m_epIdx], 1 << 0 ); // Enable IN send interrupt
-  printf("Send - %i\r\n", m_inBufferBytes);
 
-  read(m_inBufferBytes);
+#if SAMV71USB_DEBUG_IN
+  printf("Bytes = %u\r\n", (USBHS->USBHS_DEVEPTISR[m_epIdx] >> 20) & 0x7FF);
+#endif
+
+  /* Acknowledge TXINI. Datasheet 38.5.2.12: "TXINI is always cleared before
+   * clearing FIFOCON". On a control endpoint this alone releases the bank.
+   */
+  USBHS->USBHS_DEVEPTICR[m_epIdx] = USBHS_DEVEPTICR_TXINIC;
+
+  /* Hand the bank to the controller. Datasheet 38.5.2.11 notes FIFOCON is
+   * irrelevant for control endpoints and must never be used on them, but for
+   * bulk/interrupt/isochronous IN it is what actually starts the transfer.
+   */
+  if (m_parent->type!=usbEndpoint::endpointType::control){
+    USBHS->USBHS_DEVEPTIDR[m_epIdx] = USBHS_DEVEPTIDR_FIFOCONC;
+  }
 }
 
 void samV71usbEndpoint::writeZLP(){
