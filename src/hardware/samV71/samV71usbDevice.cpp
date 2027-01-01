@@ -89,10 +89,19 @@ void samV71usbDevice::interruptHandler(){
         Set_bits(USBHS->USBHS_DEVEPTICR[i], 1 << 1 ); // Clear Rx
       }
       if (epIntStatus.txIn==1){
-        epMgt[i]->isWriting=false;
-//        epMgt[i]->sendIN();
-//        epMgt[i]->interrupt(usbHardwareEndpoint::interruptType::dataTx, 0); // IN (to host) transaction
-        USBHS->USBHS_DEVEPTICR[i] = 1 << 0; // Clear Tx Interrupt
+        /* Continue a multi-packet transfer. Only reached for endpoints that are
+         * not marked async - a control endpoint completes inside write().
+         *
+         * Note TXINI is deliberately not cleared here. On a control endpoint
+         * clearing it transmits the bank (38.5.2.11), and for any endpoint the
+         * clear belongs in sendIN() alongside the data. With nothing left to
+         * send, mask the interrupt off instead so it stops re-firing.
+         */
+        if (!epMgt[i]->sendIN()){
+          epMgt[i]->isWriting=false;
+          USBHS->USBHS_DEVEPTIDR[i] = 1 << 0; // TXINEC - stop the interrupt re-firing
+          epMgt[i]->interrupt(usbHardwareEndpoint::interruptType::dataTx, 0); // IN (to host) transaction
+        }
       }
       
       USBHS->USBHS_DEVEPTICR[i]=0xFF; // Clear interrrupt flags because we've handled anything of interest.
@@ -292,6 +301,9 @@ bool samV71usbDevice::allocateEndpointBuffer(uint8_t **buffer, uint16_t bufferSi
 samV71usbEndpoint::samV71usbEndpoint(usbEndpoint *parent, uint8_t epIdx) : usbHardwareEndpoint(parent)
 {
   m_epIdx=epIdx;
+  m_inBufferBytes=0;
+  m_inBufferSent=0;
+  m_zlpPending=false;
 }
 
 uint8_t samV71usbEndpoint::sizeCode(usbEndpoint::endpointSize sz){
@@ -412,81 +424,126 @@ void samV71usbEndpoint::readComplete(){
 }
 
 uint16_t samV71usbEndpoint::write(uint8_t *data, uint16_t nBytes){
-  uint32_t timeout;
+  uint16_t packetSize=(uint16_t)m_parent->size;
 
   if (data!=nullptr) memcpy(m_parent->inBuffer, data, nBytes);
+
   m_inBufferBytes=nBytes;
+  m_inBufferSent=0;
 
+  /* Decide up front whether this transfer needs a terminating zero-length
+   * packet. One is required when we are sending less than the host asked for
+   * and the data is an exact multiple of the endpoint size, because there is
+   * then no short packet to mark the end. Only mandated for control transfers;
+   * for bulk it is protocol-specific and left to the caller.
+   */
+  m_zlpPending = (m_parent->type==usbEndpoint::endpointType::control)
+              && ((nBytes % packetSize)==0)
+              && (nBytes < m_parent->transferLength);
+
+  return driveIN();
+}
+
+void samV71usbEndpoint::writeZLP(){
+  m_inBufferBytes=0;
+  m_inBufferSent=0;
+  m_zlpPending=true;   // the zero-length packet is the whole transfer
+  driveIN();
+}
+
+uint16_t samV71usbEndpoint::driveIN(){
   isWriting=true;
-  sendIN();
 
-  /* Wait for the transfer to complete.
+  /* Control endpoints transfer synchronously.
    *
-   * usbDev::deviceEndpoint::dataRecieved() requests a STALL on every path out
-   * of the function, including the ones that succeeded. Datasheet 38.5.2.10
-   * states that while STALLRQ is set "all following requests are discarded
-   * ... and handshaked with a STALL", so returning before the host has
-   * collected the bank loses the data we just queued.
-   *
-   * The SAMD21 driver avoids this by polling TRCPT1 here; do the equivalent
-   * and poll TXINI, which hardware sets again once the bank is free.
+   * usbDev::deviceEndpoint::dataRecieved() may stall the endpoint on the way
+   * out, and datasheet 38.5.2.10 states that while STALLRQ is set "all
+   * following requests are discarded ... and handshaked with a STALL". The
+   * whole transfer therefore has to be on the wire before we return. The
+   * SAMD21 driver does the same thing by polling TRCPT1.
    */
   if (m_parent->async){
-    timeout=SAMV71USB_IN_TIMEOUT;
-    while ((USBHS->USBHS_DEVEPTISR[m_epIdx] & USBHS_DEVEPTISR_TXINI)==0){
-      if ((USBHS->USBHS_DEVEPTISR[m_epIdx] & USBHS_DEVEPTISR_STALLEDI)!=0) break;
-      if (timeout==0) break;
-      timeout--;
-    }
+    while (sendIN()){ }
     isWriting=false;
-    return nBytes;
+    return m_inBufferSent;
   }
 
+  sendIN();   // remaining packets are sent from the TXINI interrupt
   return 0;
 }
 
-void samV71usbEndpoint::sendIN(){
-  uint16_t i;
+bool samV71usbEndpoint::inTransferPending(){
+  if (m_inBufferSent < m_inBufferBytes) return true;
+  return m_zlpPending;
+}
+
+bool samV71usbEndpoint::sendIN(){
+  uint16_t i, chunk;
+  uint16_t packetSize=(uint16_t)m_parent->size;
   uint32_t timeout;
  
   USBHS_DEVEPTISR_t sts;
 
+  if (!inTransferPending()) return false;
+
+  /* One packet's worth, or whatever is left of the data. When only the
+   * terminating ZLP remains this is zero, which is exactly what we want.
+   */
+  chunk = m_inBufferBytes - m_inBufferSent;
+  if (chunk > packetSize) chunk = packetSize;
+
   /* Wait for the current bank to be free. Datasheet 38.5.2.12: hardware sets
    * TXINI (together with FIFOCON) when the bank can be written.
+   *
+   * A host may end a control read early by moving to the status stage, which
+   * shows up as RXOUTI. Datasheet 38.5.2.12 notes that once the controller
+   * detects the status stage "all data written by the CPU is lost and clearing
+   * TXINI has no effect", so abandon the rest of the transfer rather than
+   * spinning for a bank that is never coming.
    */
   timeout=SAMV71USB_IN_TIMEOUT;
   while (true){
     sts.reg=USBHS->USBHS_DEVEPTISR[m_epIdx];
     
-    if (sts.txIn==1 && sts.nBusyBanks==0 && sts.rxSetup==0) break;
+    if (sts.rxOut==1 || sts.rxSetup==1){
+      // Host has moved on. Drop what is left; the core will answer the new request.
+      m_inBufferSent=m_inBufferBytes;
+      m_zlpPending=false;
+      return false;
+    }
+    if (sts.txIn==1 && sts.nBusyBanks==0) break;
     if (timeout==0){
       printf("EP %u - IN bank busy, send abandoned\r\n", m_epIdx);
-      return;
+      m_inBufferSent=m_inBufferBytes;
+      m_zlpPending=false;
+      return false;
     }
     timeout--;
   }
 
 #if SAMV71USB_DEBUG_IN
-  printf("DevEptIsr = %08lx\r\n", USBHS->USBHS_DEVEPTISR[m_epIdx] );
-  printf("Send - %i - ", m_inBufferBytes);
-  for (i=0;i<m_inBufferBytes;i++) printf("%02x ", m_parent->inBuffer[i]);
+  printf("DevEptIsr = %08lx\r\n", sts.reg );
+  printf("Send - %u of %u - ", chunk, m_inBufferBytes);
+  for (i=0;i<chunk;i++) printf("%02x ", m_parent->inBuffer[m_inBufferSent+i]);
   printf("\r\n");
 #endif
 
   // Write to hardware endpoint buffer.
   volatile uint8_t *fifo = (uint8_t *) & endpoint_fifo_access(m_epIdx, 8);
 
-  for (i=0;i<m_inBufferBytes;i++){
-    *fifo++ = m_parent->inBuffer[i];
+  for (i=0;i<chunk;i++){
+    *fifo++ = m_parent->inBuffer[m_inBufferSent+i];
   }
 
 #if SAMV71USB_DEBUG_IN
   printf("Bytes = %u\r\n", (USBHS->USBHS_DEVEPTISR[m_epIdx] >> 20) & 0x7FF);
 #endif
 
-  if ( ((USBHS->USBHS_DEVEPTISR[m_epIdx] >> 20) & 0x7FF) != m_inBufferBytes){
+  if ( ((USBHS->USBHS_DEVEPTISR[m_epIdx] >> 20) & 0x7FF) != chunk){
     printf("EP %i - Incorrect number of bytes in FIFO - write dropped\r\n", m_epIdx);
-    return; // Fail 
+    m_inBufferSent=m_inBufferBytes;
+    m_zlpPending=false;
+    return false; // Fail 
   }    
   
   /* Acknowledge TXINI. Datasheet 38.5.2.12: "TXINI is always cleared before
@@ -501,11 +558,13 @@ void samV71usbEndpoint::sendIN(){
   if (m_parent->type!=usbEndpoint::endpointType::control){
     USBHS->USBHS_DEVEPTIDR[m_epIdx] = USBHS_DEVEPTIDR_FIFOCONC;
   }
-}
 
-void samV71usbEndpoint::writeZLP(){
-  uint32_t data=0;
-  write((uint8_t*)&data, 0);
+  m_inBufferSent += chunk;
+
+  // A short packet - including a zero-length one - ends the transfer.
+  if (chunk < packetSize) m_zlpPending=false;
+
+  return inTransferPending();
 }
 
 void samV71usbEndpoint::writeStall(){

@@ -63,6 +63,7 @@ class usbEndpoint
     uint8_t*                        outBuffer;
     uint16_t                        bytesRx;
     uint16_t                        bytesTx;
+    uint16_t                        transferLength; ///< Length the host asked for (wLength). Set by write(); used to decide whether a transfer needs a terminating zero-length packet.
     usbHardwareEndpoint             *hw;
     bool                            async; ///< Force Asynchronous transfer if true (normally only control endpoints).
 

@@ -29,11 +29,23 @@ class samV71usbEndpoint : public usbHardwareEndpoint
     void disable();
     void enable();
     
-    void sendIN();
+    //! Send one packet of the transfer set up by write() or writeZLP().
+    //! \return true if further packets remain for this transfer.
+    bool sendIN();
+    //! \return true if sendIN() still has data or a terminating ZLP to send.
+    bool inTransferPending();
     
   private:
+    //! Push packets for the current transfer. Synchronous for endpoints marked
+    //! async (control endpoints), which must complete before returning to
+    //! usbDev::deviceEndpoint::dataRecieved(); otherwise the first packet is
+    //! sent here and the rest follow from the TXINI interrupt.
+    uint16_t driveIN();
+
     uint8_t m_epIdx;
-    uint16_t m_inBufferBytes;
+    uint16_t m_inBufferBytes; ///< Total bytes to send for the current transfer.
+    uint16_t m_inBufferSent;  ///< Bytes of it already handed to the controller.
+    bool m_zlpPending;        ///< Transfer still needs a terminating zero-length packet.
     USBHS_DEVEPTIER_t epIer;
 };
 
