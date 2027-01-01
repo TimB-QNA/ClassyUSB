@@ -78,14 +78,11 @@ void samV71usbDevice::interruptHandler(){
     // Handle endpoint interrupts
     for (i=0;i<maxHardwareEndpoints;i++){
       epIntStatus.reg=USBHS->USBHS_DEVEPTISR[i];
-      USBHS->USBHS_DEVEPTICR[i]=0xFF; // Clear interrrupt flags because we're about to handle anything of interest.
 //      if (epMgt[i]!=nullptr) printf("EP %u - Sts 0x%08lx\r\n", i, epIntStatus.reg);
     
       if (epIntStatus.rxSetup==1){
 //        printf("Setup\r\n");
-        Set_bits(USBHS->USBHS_DEVEPTICR[i], 1 << 2 ); // Clear Rx Setup
         epMgt[i]->interrupt(usbHardwareEndpoint::interruptType::dataRx, epIntStatus.byteCount); // OUT (from host) transaction
-        
       }
       if (epIntStatus.rxOut==1){
         epMgt[i]->interrupt(usbHardwareEndpoint::interruptType::dataRx, epIntStatus.byteCount); // OUT (from host) transaction
@@ -97,6 +94,8 @@ void samV71usbDevice::interruptHandler(){
 //        epMgt[i]->interrupt(usbHardwareEndpoint::interruptType::dataTx, 0); // IN (to host) transaction
         USBHS->USBHS_DEVEPTICR[i] = 1 << 0; // Clear Tx Interrupt
       }
+      
+      USBHS->USBHS_DEVEPTICR[i]=0xFF; // Clear interrrupt flags because we've handled anything of interest.
     }
   }      // Endpoint interrupts
   
@@ -398,17 +397,17 @@ void samV71usbEndpoint::read(uint16_t msgSize){
     m_parent->outBuffer[i] = *fifo++;
   }
 
-  readComplete();
-
+#if SAMV71USB_DEBUG_IN
   printf("Read - %i - ", msgSize);
   for (i=0;i<msgSize;i++) printf("%02x ", m_parent->outBuffer[i]);
   printf("\r\n");
-  
+#endif
+
   readComplete();
-}  
+}    
 
 void samV71usbEndpoint::readComplete(){
-  USBHS->USBHS_DEVEPTICR[m_epIdx] = 1 << 1; // Set OUT packet received.
+  USBHS->USBHS_DEVEPTICR[m_epIdx] = (1 << 2) | (1 << 1); // Clear Setup flag and OUT packet received flag.
   USBHS->USBHS_DEVEPTIDR[m_epIdx] = 1 << 14; // Clear current FIFO bank
 }
 
@@ -449,12 +448,17 @@ uint16_t samV71usbEndpoint::write(uint8_t *data, uint16_t nBytes){
 void samV71usbEndpoint::sendIN(){
   uint16_t i;
   uint32_t timeout;
+ 
+  USBHS_DEVEPTISR_t sts;
 
   /* Wait for the current bank to be free. Datasheet 38.5.2.12: hardware sets
    * TXINI (together with FIFOCON) when the bank can be written.
    */
   timeout=SAMV71USB_IN_TIMEOUT;
-  while ((USBHS->USBHS_DEVEPTISR[m_epIdx] & USBHS_DEVEPTISR_TXINI)==0){
+  while (true){
+    sts.reg=USBHS->USBHS_DEVEPTISR[m_epIdx];
+    
+    if (sts.txIn==1 && sts.nBusyBanks==0 && sts.rxSetup==0) break;
     if (timeout==0){
       printf("EP %u - IN bank busy, send abandoned\r\n", m_epIdx);
       return;
@@ -480,6 +484,11 @@ void samV71usbEndpoint::sendIN(){
   printf("Bytes = %u\r\n", (USBHS->USBHS_DEVEPTISR[m_epIdx] >> 20) & 0x7FF);
 #endif
 
+  if ( ((USBHS->USBHS_DEVEPTISR[m_epIdx] >> 20) & 0x7FF) != m_inBufferBytes){
+    printf("EP %i - Incorrect number of bytes in FIFO - write dropped\r\n", m_epIdx);
+    return; // Fail 
+  }    
+  
   /* Acknowledge TXINI. Datasheet 38.5.2.12: "TXINI is always cleared before
    * clearing FIFOCON". On a control endpoint this alone releases the bank.
    */
