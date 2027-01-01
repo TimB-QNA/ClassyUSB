@@ -13,7 +13,7 @@
 
 //! Set to 1 to trace IN transfers. The per-byte printf is slow enough to
 //! change the timing of a control transfer, so it is off by default.
-#define SAMV71USB_DEBUG_IN 0
+#define SAMV71USB_DEBUG_IN 1
 
 //! Get 64-, 32-, 16- or 8-bit access to FIFO data register of selected endpoint.
 //! @param ep Endpoint of which to access FIFO data register
@@ -394,8 +394,6 @@ void samV71usbEndpoint::read(uint16_t msgSize){
   volatile uint8_t *fifo = (uint8_t *) & endpoint_fifo_access(m_epIdx, 8);
   volatile uint8_t *dest = m_parent->outBuffer;
   
-  USBHS->USBHS_DEVEPTICR[m_epIdx] = 1 << 0; // Ack Tx (IN) data
-  
   for (i=0;i<msgSize;i++){
     m_parent->outBuffer[i] = *fifo++;
   }
@@ -410,7 +408,7 @@ void samV71usbEndpoint::read(uint16_t msgSize){
 }  
 
 void samV71usbEndpoint::readComplete(){
-  USBHS->USBHS_DEVEPTIDR[m_epIdx] = 1 << 1; // Set OUT packet received.
+  USBHS->USBHS_DEVEPTICR[m_epIdx] = 1 << 1; // Set OUT packet received.
   USBHS->USBHS_DEVEPTIDR[m_epIdx] = 1 << 14; // Clear current FIFO bank
 }
 
