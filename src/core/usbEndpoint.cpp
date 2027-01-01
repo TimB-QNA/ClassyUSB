@@ -24,6 +24,7 @@ usbEndpoint::usbEndpoint(uint16_t bufferSz, usbEndpoint::endpointSize sz, usbEnd
   
   inBuffer=nullptr;
   outBuffer=nullptr;
+  transferLength=0;
   m_endpointNumber=0x0F;
   
   async=true;
@@ -95,6 +96,14 @@ uint16_t usbEndpoint::write(uint8_t *data, uint16_t nBytes, uint16_t maxLength){
 
   if (msgLen>maxLength) msgLen=maxLength;
   if (msgLen>bufferSize) msgLen=bufferSize;
+
+  /* Record what the host actually asked for. A transfer that is shorter than
+   * the request has to be terminated by a short packet, and where the data is
+   * an exact multiple of the endpoint size that short packet must be a
+   * zero-length one. Hardware that splits transfers itself (e.g. the SAMD21,
+   * via AUTO_ZLP) ignores this.
+   */
+  transferLength=maxLength;
 
   return hw->write(data, msgLen);
 }
