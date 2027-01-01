@@ -1,32 +1,36 @@
 #include "samv71usbDevice.h"
-#include "sam.h"
+#include <sam.h>
 #include <string.h>
-
 #include <stdio.h>
 
+
 #define USBHS_FIFO_ADDR(ep) ((volatile uint32_t *)(0xA0100000UL + (0x10000UL * (ep))))
+
+#define USBHS_RAM_ADDR 0xA0100000u
+
+//! Get 64-, 32-, 16- or 8-bit access to FIFO data register of selected endpoint.
+//! @param ep Endpoint of which to access FIFO data register
+//! @param scale Data scale in bits: 64, 32, 16 or 8
+//! @return Volatile 64-, 32-, 16- or 8-bit data pointer to FIFO data register
+//! @warning It is up to the user of this macro to make sure that all accesses
+//! are aligned with their natural boundaries except 64-bit accesses which
+//! require only 32-bit alignment.
+//! @warning It is up to the user of this macro to make sure that used HSB
+//! addresses are identical to the DPRAM internal pointer modulo 32 bits.
+#define TPASTE3( a, b, c)                         a##b##c
+#define endpoint_fifo_access(ep, scale) (((volatile TPASTE3(uint, scale, _t) (*)[0x8000 / ((scale) / 8)])USBHS_RAM_ADDR)[(ep)])
 
 #define Clr_bits(lvalue, mask)  ((lvalue) &= ~(mask))
 #define Set_bits(lvalue, mask)  ((lvalue) |=  (mask))
 #define Tgl_bits(lvalue, mask)  ((lvalue) ^=  (mask))
 #define Tst_bits( value, mask)  (Rd_bits(value, mask) != 0)
 
-//! @name USBHS device attach control
-//! These macros manage the USBHS Device attach.
-//! @{
-//! Detaches from USB bus
-#define udd_detach_device()               (Set_bits(USBHS->USBHS_DEVCTRL, USBHS_DEVCTRL_DETACH))
-//! Attaches to USB bus
-#define udd_attach_device()               (Clr_bits(USBHS->USBHS_DEVCTRL, USBHS_DEVCTRL_DETACH))
-//! Test if the device is detached
-#define Is_udd_detached()                 (Tst_bits(USBHS->USBHS_DEVCTRL, USBHS_DEVCTRL_DETACH))
-//! @}
-
 static samV71usbDevice *_samv71usb_usbHw;
 
 extern "C" {
   void USBHS_Handler(){
     _samv71usb_usbHw->interruptHandler();
+    USBHS->USBHS_DEVICR=0x7F;
   }
 };
 
@@ -35,49 +39,60 @@ void samV71usbDevice::interruptHandler(){
   uint8_t i;
   USBHS_DEVISR_t sysIntStatus;
   USBHS_DEVEPTISR_t epIntStatus;
-  
+ 
   sysIntStatus.reg=USBHS->USBHS_DEVISR;
-  USBHS->USBHS_DEVICR=0x7F; // Clear global USB interrupts
+  
+//  printf("ISR = 0x%08lx\r\n", sysIntStatus.reg);
   
   if (sysIntStatus.suspend==1){
-    Set_bits(USBHS->USBHS_CTRL, 1<<14);
+//    printf("Suspend\r\n");
+//    USBHS->USBHS_DEVICR=1;
   }      
     
-  if (sysIntStatus.wakeup==1){
-    Clr_bits(USBHS->USBHS_CTRL, 1<<14);
-  } 
-    
+//   if (sysIntStatus.wakeup==1){
+//    printf("Wake\r\n");
+//    Clr_bits(USBHS->USBHS_CTRL, 1<<14);  
+//    m_suspended=false;
+//  } 
+
+/*
+  if (sysIntStatus.suspend==1)      USBHS->USBHS_DEVICR=1;
+  if (sysIntStatus.startOfFrame==1) USBHS->USBHS_DEVICR=1<<2;
+  if (sysIntStatus.wakeup==1)       USBHS->USBHS_DEVICR=1<<4;
+*/    
   if (sysIntStatus.endOfReset==1){
     // End of reset
+//    USBHS->USBHS_DEVICR=1<<3;
+//    USBHS->USBHS_DEVEPT=1;
+    for (i=0;i<maxHardwareEndpoints;i++) if (epMgt[i]!=nullptr) epMgt[i]->enable();
+  }
+
+  if ((sysIntStatus.reg & 0x3FF000)>0){
+    // Handle endpoint interrupts
     for (i=0;i<maxHardwareEndpoints;i++){
-      if (epMgt[i]!=nullptr) epMgt[i]->configure();
+      epIntStatus.reg=USBHS->USBHS_DEVEPTISR[i];
+      USBHS->USBHS_DEVEPTICR[i]=0xFF; // Clear interrrupt flags because we're about to handle anything of interest.
+//      if (epMgt[i]!=nullptr) printf("EP %u - Sts 0x%08lx\r\n", i, epIntStatus.reg);
+    
+      if (epIntStatus.rxSetup==1){
+//        printf("Setup\r\n");
+        Set_bits(USBHS->USBHS_DEVEPTICR[i], 1 << 2 ); // Clear Rx Setup
+        epMgt[i]->interrupt(usbHardwareEndpoint::interruptType::dataRx, epIntStatus.byteCount); // OUT (from host) transaction
+        
+      }
+      if (epIntStatus.rxOut==1){
+        epMgt[i]->interrupt(usbHardwareEndpoint::interruptType::dataRx, epIntStatus.byteCount); // OUT (from host) transaction
+        Set_bits(USBHS->USBHS_DEVEPTICR[i], 1 << 1 ); // Clear Rx
+      }
+      if (epIntStatus.txIn==1){
+        epMgt[i]->isWriting=false;
+//        epMgt[i]->sendIN();
+//        epMgt[i]->interrupt(usbHardwareEndpoint::interruptType::dataTx, 0); // IN (to host) transaction
+        USBHS->USBHS_DEVEPTICR[i] = 1 << 0; // Clear Tx Interrupt
+      }
     }
-  }
-
-  for (i=0;i<maxHardwareEndpoints;i++){
-    epIntStatus.reg=USBHS->USBHS_DEVEPTISR[i];
-
-    if (epMgt[i]==nullptr){
-      USBHS->USBHS_DEVEPTICR[i]=0xFF;
-      continue;
-    }      
-
-    if (epIntStatus.rxSetup==1){
-      epMgt[i]->interrupt(usbHardwareEndpoint::interruptType::dataRx, epIntStatus.byteCount); // OUT (from host) transaction
-      USBHS->USBHS_DEVEPTICR[i] = 1 << 2; // Clear RxSetup
-    }
-    if (epIntStatus.rxOut==1){
-      epMgt[i]->interrupt(usbHardwareEndpoint::interruptType::dataRx, epIntStatus.byteCount); // OUT (from host) transaction
-      USBHS->USBHS_DEVEPTICR[i] = 1 << 1; // Clear Rx Interrupt
-    }
-    if (epIntStatus.txIn==1){
-      epMgt[i]->isWriting=false;
-      epMgt[i]->interrupt(usbHardwareEndpoint::interruptType::dataTx, 0); // IN (to host) transaction
-      USBHS->USBHS_DEVEPTICR[i] = 1 << 0; // Clear Tx Interrupt
-    }
-    USBHS->USBHS_DEVEPTICR[i]=0xFF;
-  }
-
+  }      // Endpoint interrupts
+  
 }
 
 samV71usbDevice::samV71usbDevice(samV71usbDevice::clockSource clkSrc) : usbDev() {
@@ -85,6 +100,7 @@ samV71usbDevice::samV71usbDevice(samV71usbDevice::clockSource clkSrc) : usbDev()
   maxHardwareEndpoints=SAMUSBV71_MAX_EPS;  // Maximum number of endpoints supported by this hardware - used in usbDev.
   _samv71usb_usbHw=this;
   m_clkSrc=clkSrc;
+  m_suspended=true;
   for (i=0;i<maxHardwareEndpoints;i++) epMgt[i]=nullptr;
 }
 
@@ -94,7 +110,7 @@ bool samV71usbDevice::addEndpointToHardware(uint8_t idx, usbEndpoint *ep){
   
   for (i=0;i<maxHardwareEndpoints;i++){
     if (epMgt[i]==nullptr){
-      printf("Endpoint %i is free.\r\n");
+      printf("Endpoint %i is free.\r\n",i);
       epMgt[i]=new samV71usbEndpoint(ep, i);
       epMgt[i]->configure();
       ep->setHardwareEndpoint(i, epMgt[i]);
@@ -110,113 +126,99 @@ void samV71usbDevice::initialiseHardware(){
   configurePins();
   UTMI->UTMI_OHCIICR=0;
   
+  printf("Configure device mode\r\n");
+  // Configure device mode and enable USB subsystem
+  USBHS->USBHS_CTRL = USBHS_CTRL_UIMOD_DEVICE | USBHS_CTRL_USBE | USBHS_CTRL_VBUSHWC | USBHS_CTRL_FRZCLK;
+
   printf("Configuring clock\r\n");
-  configureClock();
+  if (!configureClock()){
+    printf("Failed to configure clock\r\n");
+  }
   
   printf("Configuring USB subsystem\r\n");
-//  NVIC_SetPriority((IRQn_Type) ID_USBHS, UDD_USB_INT_LEVEL);
-//  NVIC_EnableIRQ((IRQn_Type) ID_USBHS);
-  
-  PMC->PMC_FSMR |= PMC_FSMR_USBAL;
-   
-  USBHS->USBHS_CTRL = USBHS_CTRL_UIMOD_DEVICE;
-  
   USBHS->USBHS_CTRL = USBHS_CTRL_UIMOD_DEVICE | USBHS_CTRL_USBE | USBHS_CTRL_VBUSHWC;
-
-//  Set_bits(USBHS->USBHS_DEVIER, 1);
-//  Set_bits(USBHS->USBHS_DEVIER, 1 << 3);
-//  Set_bits(USBHS->USBHS_DEVIER, 1 << 4);
   
-//  NVIC_SetPriority((IRQn_Type) ID_USBHS, UDD_USB_INT_LEVEL);
-//  NVIC_EnableIRQ((IRQn_Type) ID_USBHS);
+// Uncomment line below to allow USB to wake chip - fast startup mode register - DS pg 194
+//  PMC->PMC_FSMR |= PMC_FSMR_USBAL;
+   
+  m_suspended=false;
+  
+// Enable interrupts
+//   End of Reset and Endpoint 0
+
+  USBHS->USBHS_DEVIER = 1<<3;
+//  Set_bits(USBHS->USBHS_DEVIER, 1 << 3); // End Of Reset
+//  Set_bits(USBHS->USBHS_DEVIER, 1 << 12); // Endpoint 0
+  
+//  Set_bits(USBHS->USBHS_DEVIER, 1 << 4);
+//  USBHS->USBHS_DEVIER=0x3FF07F; // All interrupts except DMA
+
+  USBHS->USBHS_DEVCTRL = 1 << 8; // Detach from bus.
+
+  NVIC_ClearPendingIRQ(USBHS_IRQn);
+  NVIC_SetPriority(USBHS_IRQn, 5);  // Level 5 copied from Atmel Start
+  NVIC_EnableIRQ(USBHS_IRQn);
 }
 
 /*!
  * This function configures the clocks required for USB. It expects a 12MHz main crystal.
  */
-void samV71usbDevice::configureClock(){
+bool samV71usbDevice::configureClock(){
   uint32_t pcr;
-  
+  uint16_t timeout;  
   PMC->PMC_WPMR  = 0x504D4300; // Unlock PMC registers - page 298
 
   printf("Start USB Peripheral clock\r\n");
   PMC->PMC_PCER1 = 1 << 2; // Enable PID34
 
   printf("Start UTMI PLL\r\n");
+  // Set main crystal dependence
+  //  - note if not using a 12 or 16MHz main crystal
+  //    you'll have to use the PLLA clock which is a
+  //    totally different clock setup.
   if (m_clkSrc==samV71usbDevice::clockSource::xtal12MHz) UTMI->UTMI_CKTRIM = 0; // 12MHz Base frequency
   if (m_clkSrc==samV71usbDevice::clockSource::xtal16MHz) UTMI->UTMI_CKTRIM = 1; // 16MHz Base frequency
   
-  PMC->CKGR_UCKR = CKGR_UCKR_UPLLCOUNT(3) | CKGR_UCKR_UPLLEN; // Enable 
-  /* Wait UTMI PLL Lock Status */
-//  while (!(PMC->PMC_SR & PMC_SR_LOCKU));
-  printf("PMC_SR 0 = 0x%04x\r\n", PMC->PMC_SR);
-  while ((PMC->PMC_SR & PMC_SR_LOCKU)==0);
-  {
-    printf("PMC_SR 1 = 0x%04x\r\n", PMC->PMC_SR);
-  }
-
-  printf("PMC_SR 2 = 0x%04x\r\n", PMC->PMC_SR);
-
-//  PMC->PMC_PCR = 34 & 0x7F;
-//  pcr = PMC->PMC_PCR | PMC_PCR_EN | PMC_PCR_CMD;
-//  PMC->PMC_PCR = pcr;
-
-  printf("Enabling USB Clock\r\n");
-  PMC->PMC_USB = PMC_USB_USBS | PMC_USB_USBDIV(0);
-  PMC->PMC_SCER = PMC_SCER_USBCLK;
-/*  
-  UTMI->UTMI_CKTRIM=0; // 12MHz reference clock
-  PMC->CKGR_UCKR=(32 << 20) | (1<<16);
-  // Wait for clock to be ready
-  while (PMC->PMC_SR & PMC_SR_LOCKU_Msk);
-
-  PMC->PMC_USB=1;                     // USB Clock source from UPLL
-  PMC->PMC_SCER=PMC_SCER_USBCLK_Msk;  // Enable USB Clock
+  // Start UTMI_PLL for 480MHz operation (High speed USB)
+  PMC->CKGR_UCKR  = CKGR_UCKR_UPLLCOUNT(3);
+  PMC->CKGR_UCKR |= CKGR_UCKR_UPLLEN; // Enable
   
   PMC->PMC_WPMR  = 0x504D4301; // Lock PMC registers - page 298
-  */
+    
+//   printf("Status = 0x%x\r\n", PMC->PMC_SR);
+  // Wait for UTMI PLL Lock Status
+  timeout=65535;
+  while ((PMC->PMC_SR & PMC_SR_LOCKU)==0)
+  {
+    if (timeout==0) return false;
+    timeout--;
+  }
+
+  printf("UTMI Running\r\n");
+
+// Wait for UTMI clock to be usable via USBHS
+  timeout=65535;
+  while ((USBHS->USBHS_SR & USBHS_SR_CLKUSABLE)==0)
+  {
+    if (timeout==0) return false;
+    timeout--;
+  }
+
+  printf("UTMI Usable\r\n");
+  
+// USB_48M clock not required in high speed mode - uncomment for FS mode
+//  printf("Enabling 48MHz USB Clock\r\n");
+//  PMC->PMC_USB = 1; // | (9 << 8);
+//  PMC->PMC_SCER = PMC_SCER_USBCLK;
+
+  return true;
 }
 
 void samV71usbDevice::configurePins(){
 }
 
 void samV71usbDevice::attach(){
-//  uint32_t flags;
-//  flags = cpu_irq_save();
-  udd_attach_device();
-  
-//  USBHS->USBHS_DEVCTRL.bit.DETACH=0; //, USBHS_DEVCTRL_DETACH)
-  
-/*
-  // At startup the USB bus state is unknown,
-  // therefore the state is considered IDLE to not miss any USB event
-  udd_sleep_mode(true);
-  otg_unfreeze_clock();
-
-  // This section of clock check can be improved with a check of
-  // USB clock source via sysclk()
-  // Check USB clock because the source can be a PLL
-  while (!Is_otg_clock_usable());
-
-  // Authorize attach if Vbus is present
-  udd_attach_device();
-  // Enable USB line events
-  udd_enable_reset_interrupt();
-  udd_enable_suspend_interrupt();
-  udd_enable_wake_up_interrupt();
-  udd_enable_sof_interrupt();
-  // Reset following interupts flag
-  udd_ack_reset();
-  udd_ack_sof();
-  udd_ack_msof();
-  // The first suspend interrupt must be forced
-  // The first suspend interrupt is not detected else raise it
-  udd_raise_suspend();
-
-  udd_ack_wake_up();
-  otg_freeze_clock();
-  cpu_irq_restore(flags);
-*/
+  USBHS->USBHS_DEVCTRL = 0;
 }
 
 void samV71usbDevice::hardwareExec(uint64_t millis){
@@ -226,11 +228,10 @@ void samV71usbDevice::hardwareExec(uint64_t millis){
 
 // Set device address on bus.
 void samV71usbDevice::setAddress(uint8_t addr){
-//  USB->DEVICE.DADD.bit.ADDEN = 0x00;
-//  USB->DEVICE.DADD.bit.DADD  = addr & 0x7F;
-//  USB->DEVICE.DADD.bit.ADDEN = 1;
+  printf("Set Address %u\r\n", addr);
   
-//  USB->DEVICE.DADD.reg = USB_DEVICE_DADD_ADDEN | USB_DEVICE_DADD_DADD(addr);
+  Set_bits(USBHS->USBHS_DEVCTRL, addr & 0x7F );
+  Set_bits(USBHS->USBHS_DEVCTRL, 1 << 7 );
 }
 
 void samV71usbDevice::setMode(usbModeTypes mode){
@@ -282,18 +283,9 @@ bool samV71usbDevice::allocateEndpointBuffer(uint8_t **buffer, uint16_t bufferSi
     return true;
 }
 
-
-
-
 samV71usbEndpoint::samV71usbEndpoint(usbEndpoint *parent, uint8_t epIdx) : usbHardwareEndpoint(parent)
 {
   m_epIdx=epIdx;
-  
-  /*
-  ep  = &USB->DEVICE.DeviceEndpoint[epIdx];
-  in  = &hwEp[epIdx].in;
-  out = &hwEp[epIdx].out;
-  */
 }
 
 uint8_t samV71usbEndpoint::sizeCode(usbEndpoint::endpointSize sz){
@@ -305,7 +297,7 @@ uint8_t samV71usbEndpoint::sizeCode(usbEndpoint::endpointSize sz){
     case usbEndpoint::endpointSize::b128:  return 0x04;
     case usbEndpoint::endpointSize::b256:  return 0x05;
     case usbEndpoint::endpointSize::b512:  return 0x06;
-    case usbEndpoint::endpointSize::b1023: return 0x07;
+    case usbEndpoint::endpointSize::b1023: return 0x07; // actually 1024 on SAMV71
   };
   return 0x00;
 }
@@ -321,79 +313,151 @@ uint8_t samV71usbEndpoint::typeCode(usbEndpoint::endpointType type){
 }
 
 void samV71usbEndpoint::configure(){
+  uint16_t timeout;
   USBHS_DEVEPTCFG_t epCfg; epCfg.reg=0;
-  USBHS_DEVEPTIER_t epIer; epIer.reg=0;
+
+  disable();
+  reset();    
+  enable();
+   
+  printf("Configuring EP %u\r\n", m_epIdx);
+  isWriting=false;
   
   epCfg.alloc  = 1; // Auto allocate memory
   epCfg.epsize = sizeCode(m_parent->size); // Endpoint size
+  epCfg.epbk=0; // 1 Endpoint bank - for simplicity at present.
   if (m_parent->dir==usbEndpoint::endpointDirection::in)  epCfg.epdir=1;
-  if (m_parent->type==usbEndpoint::endpointType::control) epCfg.epdir=0;
+  
+  if (m_parent->type==usbEndpoint::endpointType::control){
+    epCfg.epdir=0;
+    epCfg.epbk=0; // Control endpoint must be single bank.
+  }
+  
   epCfg.nbtrans = 1; //One transaction per microframe (default)
   
   epCfg.eptype = typeCode(m_parent->type);
 
 // Configure interrupts
-  epIer.rxSetup = 1;
-  epIer.rxOut   = 1;
-  epIer.txIn    = 1;
-  
-  USBHS->USBHS_DEVEPT |= 1<<m_epIdx; // Enable endpoint
-  Set_bits(USBHS->USBHS_DEVIER, 1 << (12+m_epIdx));
-  
+  epIer.reg=0;
+  if (m_parent->type==usbEndpoint::endpointType::control) epIer.rxSetup = 1;
+//  if (m_parent->type==usbEndpoint::endpointDirection::out)     epIer.rxOut   = 1;
+//  if (m_parent->type==usbEndpoint::endpointDirection::in)      epIer.txIn    = 1;
+
   USBHS->USBHS_DEVEPTCFG[m_epIdx]=epCfg.reg;
   USBHS->USBHS_DEVEPTIER[m_epIdx]=epIer.reg;
-    
-  isWriting=false;
+  
+//  printf("CFG ISR %08lx\r\n", USBHS->USBHS_DEVEPTISR[m_epIdx]);
+  
+/* No need to wait and we'll assume it was OK.
+  timeout=65535;  
+  while ((USBHS->USBHS_DEVEPTISR[m_epIdx] & USBHS_DEVEPTISR_CFGOK)==0)
+  {
+    if (timeout==0) return;
+    timeout--;
+  }
+*/  
+//  
+  printf("EP %u configured\r\n", m_epIdx);
+}
+
+void samV71usbEndpoint::reset(){
+//  printf("Endpoint %u  reset\r\n", m_epIdx);
+  Set_bits(USBHS->USBHS_DEVEPT, 1 << (m_epIdx+16) );
+}  
+
+void samV71usbEndpoint::disable(){
+//  printf("Endpoint %u disable\r\n", m_epIdx);
+  Clr_bits(USBHS->USBHS_DEVEPT, 1<<m_epIdx );
+  Clr_bits(USBHS->USBHS_DEVIER, 1<<(12+m_epIdx) );
+}
+
+void samV71usbEndpoint::enable(){
+//  printf("Endpoint %u enable\r\n", m_epIdx);
+  Clr_bits(USBHS->USBHS_DEVEPT, 1<<(m_epIdx+16) );
+  Set_bits(USBHS->USBHS_DEVEPT, 1<<m_epIdx );
+  
+  USBHS->USBHS_DEVEPTIER[m_epIdx]=epIer.reg;
+  Set_bits(USBHS->USBHS_DEVIER, 1<<(12+m_epIdx) );
 }
 
 void samV71usbEndpoint::read(uint16_t msgSize){
   uint16_t i;
+  uint32_t dat;
+
+  volatile uint8_t *fifo = (uint8_t *) & endpoint_fifo_access(m_epIdx, 8);
+  volatile uint8_t *dest = m_parent->outBuffer;
   
-  // Read from hardware into endpoint buffer.
-  volatile uint32_t *fifo=USBHS_FIFO_ADDR(m_epIdx);
-  for (i=0;i<msgSize;i++) m_parent->outBuffer[i]=fifo[i];
+  USBHS->USBHS_DEVEPTICR[m_epIdx] = 1 << 0; // Ack Tx (IN) data
+  
+  for (i=0;i<msgSize;i++){
+    m_parent->outBuffer[i] = *fifo++;
+  }
+
+  readComplete();
+
+  printf("Read - %i - ", msgSize);
+  for (i=0;i<msgSize;i++) printf("%02x ", m_parent->outBuffer[i]);
+  printf("\r\n");
+  
+  readComplete();
 }  
 
 void samV71usbEndpoint::readComplete(){
-  /*
-  out->PCKSIZE.bit.BYTE_COUNT=0;
-  out->PCKSIZE.bit.MULTI_PACKET_SIZE=0;
-  ep->EPSTATUSCLR.bit.BK0RDY=1;
-  ep->EPINTFLAG.bit.TRCPT0=1;
-
-  ep->EPINTFLAG.bit.RXSTP=1;
-  */
+  USBHS->USBHS_DEVEPTIDR[m_epIdx] = 1 << 1; // Set OUT packet received.
+  USBHS->USBHS_DEVEPTIDR[m_epIdx] = 1 << 14; // Clear current FIFO bank
 }
 
 uint16_t samV71usbEndpoint::write(uint8_t *data, uint16_t nBytes){
-  /*
-  isWriting=true;
-  if (data!=nullptr && nBytes>0) memcpy(m_parent->inBuffer, data, nBytes);
-   
-  in->PCKSIZE.bit.BYTE_COUNT=nBytes;
-  in->PCKSIZE.bit.MULTI_PACKET_SIZE=0;
-  in->PCKSIZE.bit.AUTO_ZLP=1;
+  memcpy(m_parent->inBuffer, data, nBytes);
+  m_inBufferBytes=nBytes;
+/*
+  uint16_t i;
+  printf("Write - %i - ", nBytes);
+  for (i=0;i<nBytes;i++) printf("%02x ", m_parent->inBuffer[i]);
+  printf("\r\n");
+*/ 
+
+  sendIN();
   
-  ep->EPINTFLAG.bit.TRCPT1=1;  // Clear Transfer complete flag
-  ep->EPINTFLAG.bit.TRFAIL1=1;  // Clear Transfer failure flag
-  ep->EPSTATUSCLR.bit.STALLRQ1=1;
-  ep->EPSTATUSSET.bit.BK1RDY=1;
-*/
-  /* Wait for transfer to complete */
-/*  if (m_parent->async){
-    while (ep->EPINTFLAG.bit.TRCPT1==0 && ep->EPINTFLAG.bit.TRFAIL1==0){ }
-    isWriting=false;
-    if (ep->EPINTFLAG.bit.TRCPT1==1)  return nBytes;
-  }
-  */
   return 0;
 }
 
+void samV71usbEndpoint::sendIN(){
+  uint16_t i;
+  uint32_t dat;
+  
+  USBHS->USBHS_DEVEPTIDR[m_epIdx] = 1 << 0; // Ack Tx (IN) data
+  printf("DevEptIsr = %08lx\r\n", USBHS->USBHS_DEVEPTISR[m_epIdx] );
+ 
+  printf("Send - %i - ", m_inBufferBytes);
+  for (i=0;i<m_inBufferBytes;i++) printf("%02x ", m_parent->inBuffer[i]);
+  printf("\r\n");
+   
+  // Write to hardware endpoint buffer.
+  volatile uint8_t *fifo = (uint8_t *) & endpoint_fifo_access(m_epIdx, 8);
+  
+  for (i=0;i<m_inBufferBytes;i++){
+    *fifo++ = m_parent->inBuffer[i];
+  }
+  
+  printf("Bytes = %u\r\n", USBHS->USBHS_DEVEPTISR[m_epIdx] >> 20 & 0x3FF);
+  
+//  Set_bits(USBHS->USBHS_DEVEPTISR[m_epIdx], m_outBytes << 20 ); // Set number of bytes
+//  USBHS->USBHS_DEVEPTIDR[m_epIdx] = 1 << 14; // Perform hardware write
+  
+  USBHS->USBHS_DEVEPTICR[m_epIdx] = 1 << 0; // Perform hardware write
+  
+  Set_bits(USBHS->USBHS_DEVEPTIER[m_epIdx], 1 << 0 ); // Enable IN send interrupt
+  printf("Send - %i\r\n", m_inBufferBytes);
+
+  read(m_inBufferBytes);
+}
+
 void samV71usbEndpoint::writeZLP(){
-  uint8_t data=0;
-  write(&data, 0);
+  uint32_t data=0;
+  write((uint8_t*)&data, 0);
 }
 
 void samV71usbEndpoint::writeStall(){
-//  ep->EPSTATUSSET.bit.STALLRQ1=1;
+  USBHS->USBHS_DEVEPTIER[m_epIdx] = 1 << 19;
 }

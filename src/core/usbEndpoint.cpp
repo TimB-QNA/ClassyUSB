@@ -76,7 +76,7 @@ void usbEndpoint::initialise(usbDev *usbHardware){
 void usbEndpoint::setHardwareEndpoint(uint8_t address, usbHardwareEndpoint *hwEp){
   m_endpointNumber=address;
   descriptor.bEndpointAddress=address & 0x0F; // Update descriptor at same time
-  hw=hwEp; 
+  hw=hwEp;
 }
 
 uint8_t usbEndpoint::hardwareEndpoint(){
