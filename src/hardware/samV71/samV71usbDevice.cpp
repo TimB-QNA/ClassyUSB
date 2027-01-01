@@ -408,7 +408,8 @@ void samV71usbEndpoint::readComplete(){
 }
 
 uint16_t samV71usbEndpoint::write(uint8_t *data, uint16_t nBytes){
-  memcpy(m_parent->inBuffer, data, nBytes);
+  
+  if (data!=nullptr) memcpy(m_parent->inBuffer, data, nBytes);
   m_inBufferBytes=nBytes;
 /*
   uint16_t i;
@@ -440,7 +441,7 @@ void samV71usbEndpoint::sendIN(){
     *fifo++ = m_parent->inBuffer[i];
   }
   
-  printf("Bytes = %u\r\n", USBHS->USBHS_DEVEPTISR[m_epIdx] >> 20 & 0x3FF);
+  printf("Bytes = %u\r\lln", USBHS->USBHS_DEVEPTISR[m_epIdx] >> 20 & 0x3FF);
   
 //  Set_bits(USBHS->USBHS_DEVEPTISR[m_epIdx], m_outBytes << 20 ); // Set number of bytes
 //  USBHS->USBHS_DEVEPTIDR[m_epIdx] = 1 << 14; // Perform hardware write
