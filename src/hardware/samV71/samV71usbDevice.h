@@ -8,7 +8,10 @@
 #include "../../core/usbEndpoint.h"
 #include "samV71usbDeviceTypes.h"
 
-extern "C" void USB_Handler();
+//! Interrupt vector for the USB high-speed controller. Declared with C
+//! linkage so the friend declaration below matches the definition; the
+//! handler needs access to samV71usbDevice::interruptHandler().
+extern "C" void USBHS_Handler();
 
 class samV71usbEndpoint : public usbHardwareEndpoint
 {
@@ -52,7 +55,7 @@ class samV71usbEndpoint : public usbHardwareEndpoint
 
 class samV71usbDevice : public usbDev
 {
-  friend void USBHS_Handler();
+  friend void ::USBHS_Handler();
 
   public:
     enum class clockSource : uint8_t { xtal12MHz=0, xtal16MHz };
