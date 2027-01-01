@@ -8,6 +8,16 @@
 
 #define USBHS_RAM_ADDR 0xA0100000u
 
+/*! Endpoint status flags the interrupt handler acknowledges directly:
+ *  SHORTPACKET, STALLEDI, OVERFI, NAKINI and NAKOUTI.
+ *
+ *  TXINI, RXSTPI and RXOUTI are deliberately absent. Clearing TXINI on a
+ *  control endpoint transmits the bank (38.5.2.11) and clearing either receive
+ *  flag frees the bank (38.6), so those three belong to sendIN() and
+ *  readComplete(), which clear them alongside the data they relate to.
+ */
+#define SAMV71USB_EPT_ACK_MASK 0xF8u
+
 //! Iterations to spin waiting for an IN bank to become free before giving up.
 #define SAMV71USB_IN_TIMEOUT 0x00100000u
 
@@ -106,7 +116,15 @@ void samV71usbDevice::interruptHandler(){
         }
       }
       
-      USBHS->USBHS_DEVEPTICR[i]=0xFF; // Clear interrrupt flags because we've handled anything of interest.
+      /* Acknowledge the flags nothing else owns. A blanket 0xFF here used to
+       * clear TXINI for every endpoint on every pass, which queued a stray
+       * zero-length packet on EP0 whenever its IN bank was free, and killed the
+       * interrupt-driven continuation on bulk IN endpoints by clearing the very
+       * flag the next packet waits on. Leaving the receive flags alone also
+       * means a packet that arrived mid-pass re-interrupts rather than being
+       * silently dropped.
+       */
+      USBHS->USBHS_DEVEPTICR[i]=SAMV71USB_EPT_ACK_MASK;
     }
   }      // Endpoint interrupts
   
