@@ -441,7 +441,14 @@ void samV71usbEndpoint::read(uint16_t msgSize){
 
 void samV71usbEndpoint::readComplete(){
   USBHS->USBHS_DEVEPTICR[m_epIdx] = (1 << 2) | (1 << 1); // Clear Setup flag and OUT packet received flag.
-  USBHS->USBHS_DEVEPTIDR[m_epIdx] = 1 << 14; // Clear current FIFO bank
+
+  /* Release the bank. Datasheet 38.5.2.11 states FIFOCON is irrelevant for
+   * control endpoints and that software must never use them there; clearing
+   * RXSTPI/RXOUTI above has already freed the bank in that case.
+   */
+  if (m_parent->type!=usbEndpoint::endpointType::control){
+    USBHS->USBHS_DEVEPTIDR[m_epIdx] = USBHS_DEVEPTIDR_FIFOCONC;
+  }
 }
 
 uint16_t samV71usbEndpoint::write(uint8_t *data, uint16_t nBytes){
