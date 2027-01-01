@@ -224,22 +224,22 @@ usbDev::deviceEndpoint::deviceEndpoint(usbDev* usbDevice) : usbEndpoint(512, usb
 void usbDev::deviceEndpoint::dataRecieved(uint16_t nBytes){
   uint8_t tmp=0;
   uint16_t descLen=0;
-
+  bool handled=false;
   usbSetupPacket setup(outBuffer);
 
   if (setup.bmRequestType.type==usbSetupPacket::rqType::usbClass){
     for (tmp=0; tmp<m_device->nComponents; tmp++){
-        m_device->ud_component[tmp]->usbClassRequest(this, setup);
+      if (m_device->ud_component[tmp]->usbClassRequest(this, setup)) handled=true;
     }
-    writeStall();
+    if (!handled) writeStall();
     return;
   }
 
   if (setup.bmRequestType.recipient==usbSetupPacket::rqRecipient::interface){
     for (tmp=0; tmp<m_device->nComponents; tmp++){
-      m_device->ud_component[tmp]->usbInterfaceRequest(this, setup);
+      if (m_device->ud_component[tmp]->usbInterfaceRequest(this, setup)) handled=true;
     }
-    writeStall();
+    if (!handled) writeStall();
     return;
   }
   
@@ -259,22 +259,27 @@ void usbDev::deviceEndpoint::dataRecieved(uint16_t nBytes){
     case usbStandardRequestCode::getDescriptor:
       if (setup.descriptor==usbDescriptorTypes::device){
         write((uint8_t*)&m_device->ud_descriptor, m_device->ud_descriptor.bLength, setup.wLength);
+        handled=true;
       }
       if (setup.descriptor==usbDescriptorTypes::configuration){
         descLen=0;
         m_device->configDescriptor(inBuffer, &descLen);
         write(nullptr, descLen, setup.wLength);
+        handled=true;
       }
       if (setup.descriptor==usbDescriptorTypes::deviceQualifier){
         write((uint8_t*)&m_device->ud_qualifier, m_device->ud_qualifier.bLength, setup.wLength);
+        handled=true;
       }
       if (setup.descriptor==usbDescriptorTypes::string){
         descLen=0;
         if (setup.descriptorIndex==0){
           write((uint8_t*)&m_device->ud_languageList, m_device->ud_languageList.bLength, setup.wLength);
+          handled=true;
         }else{
           m_device->ud_stringDescriptors[setup.descriptorIndex-1].writeDescriptor(inBuffer, &descLen);
           write(nullptr, descLen, setup.wLength);
+          handled=true;
         }
       }
       break;
@@ -303,6 +308,6 @@ void usbDev::deviceEndpoint::dataRecieved(uint16_t nBytes){
     break;
   };
   
-  writeStall();
+  if (!handled) writeStall();
 }
 #pragma GCC pop_options
