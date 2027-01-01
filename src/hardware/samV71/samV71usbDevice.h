@@ -32,23 +32,38 @@ class samV71usbEndpoint : public usbHardwareEndpoint
     void disable();
     void enable();
     
+    //! Outcome of one call to sendIN().
+    enum class inResult : uint8_t {
+      complete=0,   ///< Nothing further to send for this transfer.
+      morePending,  ///< At least one more packet (or the terminating ZLP) to go.
+      aborted       ///< Transfer gave up; isWriting has been cleared.
+    };
+
     //! Send one packet of the transfer set up by write() or writeZLP().
-    //! \return true if further packets remain for this transfer.
-    bool sendIN();
+    samV71usbEndpoint::inResult sendIN();
     //! \return true if sendIN() still has data or a terminating ZLP to send.
     bool inTransferPending();
+    //! \return true when IN transfers on this endpoint are driven from the
+    //! TXINI interrupt rather than completed synchronously inside write().
+    bool interruptDriven();
     
   private:
-    //! Push packets for the current transfer. Synchronous for endpoints marked
-    //! async (control endpoints), which must complete before returning to
-    //! usbDev::deviceEndpoint::dataRecieved(); otherwise the first packet is
-    //! sent here and the rest follow from the TXINI interrupt.
+    //! Push packets for the current transfer. Endpoints marked async (control
+    //! endpoints) complete synchronously, because they must be on the wire
+    //! before usbDev::deviceEndpoint::dataRecieved() returns and possibly
+    //! stalls. Everything else is driven from the TXINI interrupt.
     uint16_t driveIN();
+    //! Spin until the endpoint's bank can be written, or the transfer has to be
+    //! given up. \return false if the transfer was abandoned.
+    bool waitBankFree();
+    //! Give up on the current transfer and clear isWriting.
+    void abortIN(const char *why);
 
     uint8_t m_epIdx;
     uint16_t m_inBufferBytes; ///< Total bytes to send for the current transfer.
-    uint16_t m_inBufferSent;  ///< Bytes of it already handed to the controller.
+    uint16_t m_inBufferSent;  ///< Bytes of it actually handed to the controller.
     bool m_zlpPending;        ///< Transfer still needs a terminating zero-length packet.
+    bool m_inAborted;         ///< Current transfer was given up part way.
     USBHS_DEVEPTIER_t epIer;
 };
 
